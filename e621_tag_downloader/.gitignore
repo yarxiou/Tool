@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.eggs/
+build/
+develop-eggs/
+dist/
+downloads/
+
+# PyInstaller / 打包产物
+build*/
+dist*/
+specs*/
+*.spec
+
+# 虚拟环境
+.venv/
+venv/
+env/
+ENV/
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 运行生成的数据
+config.json
+download_history.json
+*.log
+*.part
+
+# 临时截图 / 验证文件
+verify_*.png
+shot_*.png
+clipboard*.png
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
