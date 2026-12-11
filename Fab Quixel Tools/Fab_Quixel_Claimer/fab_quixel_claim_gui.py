@@ -190,6 +190,7 @@ class App(QMainWindow):
         self._log("读取登录态按“检测间隔”轮询，间隔调大可降低被风控误判的概率。")
         self._log("若读取失败：可点“从配置读取”（浏览器已登录过即可），或点“粘贴 Cookie”手动导入。")
         self._log("登录态只保存在本机，不会上传。领取前一定会弹窗确认。")
+        self._show_queue_summary()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
@@ -243,10 +244,27 @@ class App(QMainWindow):
         elif info.get("rebuilding"):
             self.live_queue.setText(f"清单: 正在建立… 已枚举 {info.get('pages', 0)} 页 / {info.get('count', 0)} 个")
 
+    def _show_queue_summary(self):
+        """启动时/刷新后显示本地快照摘要，确认程序将读哪份清单。"""
+        try:
+            qi = C.queue_info()
+        except Exception:
+            return
+        if not qi.get("ok"):
+            self.live_queue.setText("清单: 未建立（首次入库会自动全量枚举建立）")
+            return
+        pct = round((qi.get("cursor_index") or 0) / qi["total"] * 100) if qi["total"] else 0
+        who = qi.get("user_label") or qi.get("account") or "-"
+        self.live_queue.setText(
+            f"清单: 断点 {qi.get('cursor_index', 0)}/{qi['total']}（{pct}%）| "
+            f"账号 {who} | 建立于 {qi.get('built_at', '-')}"
+        )
+
     def _update_status(self, info=None):
         if info is not None:
             self.user = info.get("user")
             self.claimed = info.get("claimed")
+        self._show_queue_summary()
         ok = bool(self.user)
         self.login_label.setText("登录状态: " + ("已登录" if ok else "未登录"))
         self.user_label.setText("账号: " + (C._user_label(self.user) if ok else "-"))

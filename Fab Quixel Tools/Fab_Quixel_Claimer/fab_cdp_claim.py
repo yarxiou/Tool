@@ -509,6 +509,23 @@ def _save_queue(q: dict) -> None:
     os.replace(tmp, _queue_path())
 
 
+def queue_info() -> dict:
+    """只读快照摘要，供 GUI 启动时展示，确认断点位置。"""
+    q = _load_queue()
+    items = q.get("items") or []
+    return {
+        "ok": bool(items),
+        "built_at": q.get("built_at") or "",
+        "account": q.get("account") or "",
+        "user_label": q.get("user_label") or "",
+        "types": q.get("types") or [],
+        "total": len(items),
+        "cursor_uid": q.get("cursor_uid") or "",
+        "cursor_index": q.get("cursor_index") or 0,
+        "failed": (q.get("failed") or [])[-10:],
+    }
+
+
 def _account_key(user: dict) -> str:
     if not user:
         return ""
@@ -1032,16 +1049,7 @@ if __name__ == "__main__":
         limit = int(sys.argv[2]) if len(sys.argv) > 2 else 0
         print(json.dumps(rebuild_queue(), ensure_ascii=False, indent=2))
     elif cmd == "queue":
-        q = _load_queue()
-        print(json.dumps({
-            "ok": bool(q.get("items")),
-            "built_at": q.get("built_at"),
-            "account": q.get("account"),
-            "total": len(q.get("items") or []),
-            "cursor_uid": q.get("cursor_uid"),
-            "cursor_index": q.get("cursor_index"),
-            "failed": (q.get("failed") or [])[-10:],
-        }, ensure_ascii=False, indent=2))
+        print(json.dumps(queue_info(), ensure_ascii=False, indent=2))
     elif cmd == "claim-reset":
         if _claim_state_path().exists():
             _claim_state_path().unlink()
