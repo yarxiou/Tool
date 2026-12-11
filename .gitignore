@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# PyInstaller
+build*/
+dist*/
+*.spec.bak
+
+# 可执行文件与临时文件
+*.exe
+*.msi
+*.part
+*.tmp
+*.log
+
+# 本地抓取数据 / 登录态 / 入库状态（含隐私，禁止提交）
+*.json
+!*.example.json
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 项目数据目录
+.workbuddy/

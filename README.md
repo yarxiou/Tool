@@ -1,3 +1,12 @@
+# Tool
+
+本仓库收录多个桌面小工具：
+
+- [Fab Quixel Tools](#fab-quixel-tools) —— Fab 免费 Quixel Megascans 批量下载与一键入库
+- [E621TagDownloader](#e621tagdownloader) —— e621 标签浏览与批量下载
+
+---
+
 # E621TagDownloader
 
 一个带内嵌浏览器的 e621 标签浏览与批量下载桌面程序。程序使用 Python + PySide6 编写，可抓取/输入标签、预览筛选结果、批量下载，并支持部分选择下载、下载历史记录、重复文件确认和自定义文件命名。
@@ -182,3 +191,71 @@ e621 标签接口分页上限当前为 320，程序默认已按该上限处理�
 - 增加下载队列暂停/恢复。
 - 增加多平台支持。
 - 增加更细粒度的站点 API 兼容检测。
+
+---
+
+# Fab Quixel Tools
+
+Fab 免费 Quixel Megascans 素材的**批量下载器**与**一键入库器**。
+
+> 免责声明：本工具仅调用 Fab 站点自身使用的公开 HTTP 接口，用于管理你有权免费获取的素材。请遵守 Fab / Epic 服务条款及所在地法律，不得用于绕过付费或其他滥用行为。
+
+## 功能
+
+| | 下载器 | 一键入库器 |
+|---|---|---|
+| 入口 | `fab_megascans_downloader.py` / `fab_megascans_gui.py` | `fab_cdp_claim.py` / `fab_quixel_claim_gui.py` |
+| 登录 | 不需要 | 用户本人 Edge 登录态 |
+| 输出 | `~/Downloads/Quixel_Megascans` | 当前 Epic 账户库 |
+
+- **下载器**：4 类素材筛选；断点续传；签名链接过期（`HTTP 410`）自动换链；并发与限速；状态文件 + 目录扫描去重；GUI 确认后执行。
+- **入库器**：CDP / 专用 profile Cookie 解密 / 手动粘贴三种登录态读取；可调登录检测间隔；暂停 / 继续 / 停止；逐条成功日志（标题、类型、分类、UID、本次第几个、本机累计第几个、时间）；两阶段枚举绕过单查询约 5000 条上限；超时重试 3 次与 10 秒心跳日志。
+
+仓库顶层的 5 个 `.py` 为完整源码；`Fab_Megascans_Downloader/` 是早期单独打包目录（含旧 EXE）；4 个 `.spec` 为 PyInstaller 配置。
+
+## 安装与运行
+
+Python 3.10+（验证版本 3.13）。下载器 CLI 零第三方依赖；GUI 与入库器需要 PySide6 / cryptography / websocket-client。入库器目前面向 Windows + Edge。
+
+```bash
+pip install -r requirements.txt
+
+python fab_megascans_gui.py      # 下载器 GUI
+python fab_quixel_claim_gui.py   # 入库器 GUI
+```
+
+CLI 示例：
+
+```bash
+python fab_megascans_downloader.py --limit 10 --dry-run
+python fab_cdp_claim.py open       # 打开登录窗口
+python fab_cdp_claim.py read       # 从浏览器读取登录态
+python fab_cdp_claim.py check      # 检查登录态
+python fab_cdp_claim.py claim 10 1.5   # 入库 10 个，间隔 1.5 秒
+```
+
+入库器 GUI 流程：打开登录窗口 → 在 Edge 中登录 Epic/Fab → 关闭浏览器 → 读取登录态（失败时用「从配置读取」或「粘贴 Cookie」）→ 确认入库。
+
+## 本地状态文件
+
+- 下载状态：`<输出目录>/.download_state.json`
+- 登录态与入库状态：`%LOCALAPPDATA%/FabQuixelClaimer/`
+
+这些文件含 Cookie / 账号信息，**勿提交或分享**。`.gitignore` 已排除 `*.json`。
+
+## 打包 EXE
+
+```bash
+pyinstaller --clean -y Fab_Megascans_GUI.spec
+pyinstaller --clean -y Fab_Quixel_Claimer.spec
+```
+
+入库器打包必须保留 spec 中的 `hiddenimports`，否则运行时缺少 `fab_megascans_downloader` / `websocket` / `cryptography`。
+
+## 常见问题
+
+- **`HTTP 410 Gone`**：下载签名链接过期，程序自动重新申请。
+- **入库到约 1.3 万个就停**：Fab 单查询约 5000 条上限；当前版本按分类补查，重跑即可领取漏项。
+- **检测不到登录态**：关闭登录用 Edge 窗口后点「从配置读取」；仍失败则粘贴 Cookie。
+- **入库间隔建议 1–2 秒**：过快容易超时或触发风控。
+- **日志长时间不动**：程序每 10 秒输出心跳与当前阶段；若心跳也停止，检查进程与网络。
