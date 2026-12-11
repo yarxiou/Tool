@@ -137,6 +137,15 @@ class App(QMainWindow):
             btn2.addWidget(w)
         root.addLayout(btn2)
 
+        queue_btn = QPushButton("重建清单（全量枚举，新素材上架后用）")
+        queue_btn.setToolTip("首次入库会自动建立清单；之后重启直接读清单从断点续跑。\n仅当 Fab 上新素材需要纳入时才手动重建。")
+        queue_btn.clicked.connect(self._on_rebuild)
+        self.rebuild_btn = queue_btn
+        btn_q = QHBoxLayout()
+        btn_q.addWidget(queue_btn)
+        btn_q.addStretch(1)
+        root.addLayout(btn_q)
+
         btn3 = QHBoxLayout()
         lib_btn = QPushButton("打开 Fab 库")
         lib_btn.clicked.connect(lambda: C.open_library())
@@ -153,7 +162,8 @@ class App(QMainWindow):
         self.live_state = QLabel("状态: 就绪")
         self.live_current = QLabel("当前素材: -")
         self.live_counts = QLabel("已处理 0 | 本次新增 0 跳过 0 失败 0 | 本机累计 0 | 已运行 0s")
-        for w in (self.live_state, self.live_current, self.live_counts):
+        self.live_queue = QLabel("清单: 未建立（首次入库自动建立）")
+        for w in (self.live_state, self.live_current, self.live_counts, self.live_queue):
             w.setTextInteractionFlags(Qt.TextSelectableByMouse)
             live_layout.addWidget(w)
         root.addWidget(live)
@@ -194,7 +204,8 @@ class App(QMainWindow):
         busy = self.busy
         paused = self.pause_event.is_set()
         for w in (self.open_btn, self.read_btn, self.profile_btn, self.paste_btn,
-                  self.refresh_btn, self.open_browser_only_btn, self.claim_btn):
+                  self.refresh_btn, self.open_browser_only_btn, self.claim_btn,
+                  self.rebuild_btn):
             w.setEnabled(not busy)
         self.stop_btn.setEnabled(busy)
         self.pause_btn.setEnabled(busy and not paused)
@@ -223,6 +234,14 @@ class App(QMainWindow):
             f"跳过 {info.get('skip', 0)} 失败 {info.get('error', 0)} | "
             f"本机累计 {info.get('library_total', 0)} | 已运行 {info.get('elapsed', 0)}s"
         )
+        qt = info.get("queue_total")
+        if qt:
+            self.live_queue.setText(
+                f"清单: 断点 {info.get('queue_index', 0)}/{qt} | "
+                f"建立于 {info.get('queue_built_at') or '-'}"
+            )
+        elif info.get("rebuilding"):
+            self.live_queue.setText(f"清单: 正在建立… 已枚举 {info.get('pages', 0)} 页 / {info.get('count', 0)} 个")
 
     def _update_status(self, info=None):
         if info is not None:
@@ -340,8 +359,8 @@ class App(QMainWindow):
         self._set_busy(True, "正在入库...")
         self._update_progress({"stage": "准备中", "current": "-", "total": 0,
                                "added": 0, "skip": 0, "error": 0,
-                               "library_total": 0, "elapsed": 0})
-        self._log("用户确认，开始入库（逐个加入库）。")
+                               "library_total": 0, "elapsed": 0, "rebuilding": False})
+        self._log("用户确认，开始入库（首次会自动建清单，之后从断点续跑）。")
         self._run(self._claim_worker)
 
     def _on_pause(self):
@@ -374,6 +393,26 @@ class App(QMainWindow):
             self.cancel_event.set()
             self.status_label.setText("正在停止...")
 
+    def _on_rebuild(self):
+        if self.busy:
+            return
+        ans = QMessageBox.question(
+            self, "重建清单",
+            "将重新全量枚举 Fab 上的 Quixel 素材，更新待入库清单。\n\n"
+            "· 首次入库会自动建立清单，无需手动重建\n"
+            "· 仅在有新素材上架、想纳入清单时才需要重建\n"
+            "· 重建较慢，期间可点“停止”中止（不会写入半份清单）\n\n"
+            "已入库的素材不会重复加入。确认重建？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        self.cancel_event.clear()
+        self._set_busy(True, "重建清单中...")
+        self._update_progress({"stage": "重建清单", "rebuilding": True})
+        self._log("开始重建清单（全量枚举，仅此阶段较慢）…")
+        self._run(self._rebuild_worker)
+
     # ---------- 后台 ----------
     def _run(self, fn):
         C.set_log_callback(lambda line: self.q.put(("log", line)))
@@ -398,6 +437,13 @@ class App(QMainWindow):
         try:
             res = C.read_profile_cookies()
             self.q.put(("read", res))
+        except Exception as e:
+            self.q.put(("error", str(e)))
+
+    def _rebuild_worker(self):
+        try:
+            res = C.rebuild_queue(progress_cb=lambda info: self.q.put(("progress", dict(info, rebuilding=True))))
+            self.q.put(("rebuild", res))
         except Exception as e:
             self.q.put(("error", str(e)))
 
@@ -431,6 +477,22 @@ class App(QMainWindow):
                     self.status_label.setText("检测完成" if was_busy else prev_status)
                     if not info.get("ok"):
                         self._log("登录态检测: " + str(info.get("error")))
+                elif kind == "rebuild":
+                    res = msg[1]
+                    self._set_busy(False)
+                    if res.get("ok"):
+                        self.live_queue.setText(
+                            f"清单: 断点 0/{res.get('count', 0)} | 建立于 {res.get('built_at', '-')}"
+                        )
+                        self.status_label.setText("清单已重建")
+                        QMessageBox.information(
+                            self, "清单已重建",
+                            f"待入库 {res.get('count', 0)} 个素材。\n\n"
+                            "现在点“一键入库”即从第 1 个开始；之后重启都会从断点继续。",
+                        )
+                    else:
+                        self.status_label.setText("重建未完成")
+                        QMessageBox.warning(self, "重建未完成", str(res.get("error")))
                 elif kind == "read":
                     res = msg[1]
                     self._set_busy(False)
@@ -455,14 +517,20 @@ class App(QMainWindow):
                         "error": (res.get("stats") or {}).get("error", 0),
                         "library_total": res.get("library_total", 0),
                         "elapsed": 0,
+                        "queue_index": res.get("queue_index", 0),
+                        "queue_total": res.get("queue_total", 0),
+                        "queue_built_at": res.get("queue_built_at", ""),
                     })
                     threading.Thread(target=self._check_worker, daemon=True).start()
                     stats = res.get("stats") or {}
                     detail = (
                         f"新增 {stats.get('added', 0)} | 跳过 {stats.get('skip', 0)} | "
                         f"失败 {stats.get('error', 0)} | 共 {stats.get('total', 0)}\n"
-                        f"本次运行新增 {stats.get('added', 0)} 个 | 本机累计入库 {res.get('library_total', 0)} 个"
+                        f"本次运行新增 {stats.get('added', 0)} 个 | 本机累计入库 {res.get('library_total', 0)} 个\n"
+                        f"清单进度 {res.get('queue_index', 0)}/{res.get('queue_total', 0)}"
                     )
+                    if res.get("failed"):
+                        detail += f"\n\n本次失败 {len(res['failed'])} 个已记入清单，重启会自动跳过它们。"
                     if res.get("ok"):
                         self.last_claim_args = None
                         self._sync_buttons()

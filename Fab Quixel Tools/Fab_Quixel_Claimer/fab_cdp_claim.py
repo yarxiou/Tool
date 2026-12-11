@@ -479,6 +479,123 @@ def _save_claim_state(state: dict) -> None:
     os.replace(tmp, _claim_state_path())
 
 
+# ---------- 入库清单快照（避免重启后重复全量枚举） ----------
+
+def _queue_path() -> Path:
+    return base_dir() / "claim_queue.json"
+
+
+def _load_queue() -> dict:
+    try:
+        d = json.loads(_queue_path().read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            return {}
+        d.setdefault("version", 1)
+        d.setdefault("items", [])
+        d.setdefault("cursor_uid", "")
+        d.setdefault("cursor_index", 0)
+        d.setdefault("failed", [])
+        d.setdefault("built_at", "")
+        d.setdefault("account", "")
+        d.setdefault("types", [])
+        return d
+    except Exception:
+        return {}
+
+
+def _save_queue(q: dict) -> None:
+    tmp = _queue_path().with_suffix(".json.qtmp")
+    tmp.write_text(json.dumps(q, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, _queue_path())
+
+
+def _account_key(user: dict) -> str:
+    if not user:
+        return ""
+    for key in ("id", "uid", "userId", "email", "displayName", "name"):
+        if user.get(key):
+            return str(user[key])
+    return "unknown"
+
+
+def _valid_queue(q: dict, user: dict, types=None) -> bool:
+    if not q or q.get("version") != 1 or not q.get("items"):
+        return False
+    acct = q.get("account") or ""
+    if acct and acct != _account_key(user):
+        return False
+    if types is not None:
+        qt = sorted(q.get("types") or [])
+        if qt and qt != sorted(types):
+            return False
+    return True
+
+
+def rebuild_queue(types=None, user=None, progress_cb=None) -> dict:
+    """全量枚举一次，生成待入库清单快照。仅首次或手动重建时调用。"""
+    import fab_megascans_downloader as D
+    types = types or D.ALL_TYPES
+    cookies = _load_cookies()
+    if not cookies:
+        return {"ok": False, "error": "未读取登录态", "count": 0}
+    if user is None:
+        info = check_session()
+        if not info.get("ok"):
+            return {"ok": False, "error": info.get("error") or "登录态失效", "count": 0}
+        user = info.get("user")
+    done = set(_load_claim_state()["done"])
+    log(f"重建清单: 开始全量枚举（类型 {', '.join(types)}；首次较慢，之后直接读清单）。")
+    seen = set()
+    items = []
+    pages = [0]
+
+    def on_page(tag, n, found, err):
+        pages[0] += 1
+        if err and not err.startswith("警告:"):
+            log(f"[重建清单] 枚举 {tag} 第 {n} 页 {err}")
+        elif pages[0] == 1 or pages[0] % 20 == 0:
+            log(f"[重建清单] 已读取 {pages[0]} 页，待入库 {len(items)} 个")
+            if progress_cb:
+                try:
+                    progress_cb({"pages": pages[0], "count": len(items)})
+                except Exception:
+                    pass
+
+    try:
+        for lt, item in enum_claimable(types, 0, on_page, done):
+            if _cancel.is_set():
+                log("[重建清单] 已取消，未写入清单。")
+                return {"ok": False, "error": "已取消", "count": len(items)}
+            uid = item.get("uid")
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            items.append({
+                "uid": uid,
+                "title": item.get("title") or uid,
+                "type": lt,
+                "category": (item.get("category") or {}).get("name") or "",
+            })
+    except Exception as e:
+        return {"ok": False, "error": str(e), "count": len(items)}
+
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    q = {
+        "version": 1,
+        "account": _account_key(user),
+        "user_label": _user_label(user),
+        "types": list(types),
+        "built_at": now,
+        "cursor_uid": "",
+        "cursor_index": 0,
+        "failed": [],
+        "items": items,
+    }
+    _save_queue(q)
+    log(f"重建清单完成: 待入库 {len(items)} 个，时间 {now}。已保存到 {_queue_path().name}。")
+    return {"ok": True, "count": len(items), "built_at": now, "queue": q}
+
+
 def _added_total_in_state(state: dict) -> int:
     """本机记录中真正新增成功（2xx）的入库总数；409/无免费 offer 不计入。"""
     return sum(
@@ -613,8 +730,10 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
     if st != 200:
         return {"ok": False, "status": st, "body": "登录态失效，请重新读取登录态", "user": None}
     try:
-        who = _user_label(json.loads(body))
+        who_user = json.loads(body)
+        who = _user_label(who_user)
     except Exception:
+        who_user = {}
         who = "已登录账号"
     log(f"登录态有效（{who}），正在获取 CSRF...")
     try:
@@ -630,9 +749,44 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
     stats = {"added": 0, "skip": 0, "error": 0, "total": 0}
     errors = []
 
+    # 清单快照：首次自动建立；之后直接读取，从断点续跑，不再全量枚举
+    q = _load_queue()
+    if not _valid_queue(q, who_user, types):
+        log("[清单] 无有效快照（首次运行 / 账号或类型变更），开始建立清单…")
+        res = rebuild_queue(types, who_user, progress_cb)
+        if not res.get("ok"):
+            msg = f"建立清单失败: {res.get('error')}"
+            log("[失败] " + msg)
+            return {"ok": False, "status": 0, "body": msg, "user": None, "errors": [msg]}
+        q = res["queue"]
+    else:
+        log(f"[清单] 读取快照: {len(q['items'])} 个待入库项，建立于 {q.get('built_at', '-')}。")
+
+    items = q["items"]
+    queue_total = len(items)
+    cursor_uid = q.get("cursor_uid") or ""
+    start_idx = 0
+    if cursor_uid:
+        for _i, _it in enumerate(items):
+            if _it.get("uid") == cursor_uid:
+                start_idx = _i + 1  # 从断点的下一个开始
+                break
+        if start_idx:
+            log(f"[断点] 从快照第 {start_idx + 1}/{queue_total} 个继续（已跳过前 {start_idx} 个，零枚举请求）。")
+        else:
+            log("[断点] 断点 UID 不在当前快照中，从第 1 个开始（已入库的会自动跳过）。")
+    failed = list(q.get("failed") or [])
+
+    # 进度字段：断点位置 / 队列总数 / 快照时间
+    queue_meta = {
+        "queue_index": start_idx,
+        "queue_total": queue_total,
+        "queue_built_at": q.get("built_at", ""),
+    }
+
     # 心跳日志：任何阶段卡住都能看到程序仍在运行，以及卡在哪一步
     started = time.monotonic()
-    stage = ["枚举素材"]
+    stage = ["领取中"]
     cur = [""]
     hb_stop = threading.Event()
 
@@ -650,6 +804,7 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
             "elapsed": int(time.monotonic() - started),
             "paused": bool(pause_event is not None and pause_event.is_set()),
         }
+        info.update(queue_meta)
         info.update(extra)
         try:
             progress_cb(info)
@@ -667,23 +822,28 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
             )
             _emit_progress()
 
-    def _on_page(lt, pages, found, err):
-        if err:
-            msg = f"枚举 {lt} 第 {pages} 页 {err}"
-            if err.startswith("警告:"):
-                log("[枚举提示] " + msg)
-            else:
-                log("[枚举中断] " + msg)
-                errors.append(msg)
-        elif pages == 1 or pages % 5 == 0:
-            log(f"枚举 {lt}: 已读取 {pages} 页，发现 {found} 个待处理素材")
-
     type_text = ", ".join(types) if types else "全部类型"
-    log(f"CSRF 就绪，开始枚举素材（{type_text}；数量上限: {limit or '全部'}）。逐页读取，找到后即刻开始入库。")
+    log(f"CSRF 就绪，开始从快照入库（{type_text}；本次上限: {limit or '全部'}；快照共 {queue_total} 个）。")
     threading.Thread(target=_heartbeat, daemon=True).start()
 
+    def _advance_cursor(uid, title, reason=""):
+        """处理完一个即推进断点并落盘（按 UID 定位，不依赖数字序号）。"""
+        q["cursor_uid"] = uid
+        q["cursor_index"] = queue_meta["queue_index"]
+        q["failed"] = failed[-200:]  # 失败记录保留最近 200 条
+        _save_queue(q)
+
+    def _record_failure(uid, title, reason):
+        failed.append({"uid": uid, "title": title, "reason": reason,
+                       "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+
     try:
-        for lt, item in enum_claimable(types, limit, _on_page, set(state["done"])):
+        for idx in range(start_idx, queue_total):
+            item = items[idx]
+            queue_meta["queue_index"] = idx + 1
+            if limit and stats["total"] >= limit:
+                log(f"[数量上限] 本次已处理 {stats['total']} 个，达到上限 {limit}；断点已保存，下次从此处继续。")
+                break
             if _cancel.is_set():
                 break
             # 暂停：停在当前素材边界，点“继续”后接着处理同一个素材
@@ -705,8 +865,9 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
                 break
             uid = item.get("uid")
             title = item.get("title") or uid
+            lt = item.get("type") or "3d-model"
             cur[0] = title
-            category = (item.get("category") or {}).get("name") or "-"
+            category = item.get("category") or "-"
             stats["total"] += 1
             stage[0] = f"领取中（{lt}）"
             _emit_progress()
@@ -720,6 +881,7 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
                         else "已记录"
                     )
                     log(f"[跳过] {title} | {why} | 累计跳过 {stats['skip']} 个")
+                _advance_cursor(uid, title, "skip")
                 continue
 
             # 详情：确认可领取 + 取免费 offer
@@ -728,8 +890,11 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
                 stats["error"] += 1
                 msg = f"{title}: 详情 HTTP {st2}"
                 errors.append(msg)
+                _record_failure(uid, title, msg)
+                _advance_cursor(uid, title, msg)
                 if len(errors) <= 10:
                     log(f"[失败] {msg}")
+                _emit_progress()
                 continue
             try:
                 detail = json.loads(body2)
@@ -737,13 +902,18 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
                 stats["error"] += 1
                 msg = f"{title}: 详情解析失败"
                 errors.append(msg)
+                _record_failure(uid, title, msg)
+                _advance_cursor(uid, title, msg)
                 if len(errors) <= 10:
                     log(f"[失败] {msg}")
+                _emit_progress()
                 continue
             offer = _pick_free_offer(detail)
             if not offer:
                 stats["skip"] += 1
                 state["done"][uid] = {"title": title, "reason": "no-free-offer"}
+                _advance_cursor(uid, title, "no-free-offer")
+                _emit_progress()
                 continue
 
             headers = {
@@ -773,14 +943,17 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
                         f"[入库成功] {title} | 类型: {lt} | 分类: {category} | UID: {uid} | "
                         f"本次运行第 {stats['added']} 个 | 本机累计第 {library_total} 个 | 时间: {now}"
                     )
+                _advance_cursor(uid, title, str(st3))
             else:
                 stats["error"] += 1
                 msg = f"{title}: HTTP {st3} {resp3[:120]}"
                 errors.append(msg)
+                _record_failure(uid, title, msg)
+                _advance_cursor(uid, title, msg)
                 if len(errors) <= 10:
                     log(f"[失败] {msg}")
             if stats["total"] % 10 == 0:
-                log(f"进度 {stats['total']} | 新增 {stats['added']} 跳过 {stats['skip']} 失败 {stats['error']}")
+                log(f"进度 {stats['total']}/{queue_total} | 新增 {stats['added']} 跳过 {stats['skip']} 失败 {stats['error']}")
                 _save_claim_state(state)
             _emit_progress()
 
@@ -799,10 +972,16 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
     finally:
         hb_stop.set()
         _save_claim_state(state)
+        q["failed"] = failed[-200:]
+        _save_queue(q)
+
+    if start_idx + stats["total"] >= queue_total and not _cancel.is_set():
+        log(f"[清单] 快照已全部处理完成（{queue_total}/{queue_total}）。如需领取新上架素材，请点“重建清单”。")
 
     log(
         f"入库完成: 新增 {stats['added']} | 跳过 {stats['skip']} | 失败 {stats['error']} | 共 {stats['total']}"
         f" | 本次运行新增 {stats['added']} 个 | 本机累计入库 {library_total} 个"
+        f" | 清单进度 {queue_meta['queue_index']}/{queue_total}"
     )
     if _cancel.is_set():
         log("已按“停止”指令中断；已完成部分已保存。")
@@ -824,6 +1003,10 @@ def claim_all(types=None, limit: int = 0, interval_s: float = 1.0,
         "stats": stats,
         "library_total": library_total,
         "errors": errors[:20],
+        "queue_index": queue_meta["queue_index"],
+        "queue_total": queue_total,
+        "queue_built_at": q.get("built_at", ""),
+        "failed": failed[-200:],
     }
 
 
@@ -845,10 +1028,26 @@ if __name__ == "__main__":
         limit = int(sys.argv[2]) if len(sys.argv) > 2 else 0
         interval = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
         print(json.dumps(claim_all(limit=limit, interval_s=interval), ensure_ascii=False, indent=2))
+    elif cmd == "rebuild":
+        limit = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+        print(json.dumps(rebuild_queue(), ensure_ascii=False, indent=2))
+    elif cmd == "queue":
+        q = _load_queue()
+        print(json.dumps({
+            "ok": bool(q.get("items")),
+            "built_at": q.get("built_at"),
+            "account": q.get("account"),
+            "total": len(q.get("items") or []),
+            "cursor_uid": q.get("cursor_uid"),
+            "cursor_index": q.get("cursor_index"),
+            "failed": (q.get("failed") or [])[-10:],
+        }, ensure_ascii=False, indent=2))
     elif cmd == "claim-reset":
         if _claim_state_path().exists():
             _claim_state_path().unlink()
-        print("入库状态已清空")
+        if _queue_path().exists():
+            _queue_path().unlink()
+        print("入库状态与清单快照已清空")
     else:
         info = check_session()
         print(json.dumps({
