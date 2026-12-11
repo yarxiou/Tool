@@ -1,0 +1,6 @@
+# 下载器 CLI 仅用 Python 标准库，无第三方依赖。
+# GUI 需要 PySide6：
+PySide6>=6.6
+
+# 打包 EXE 时需要：
+pyinstaller>=6.0

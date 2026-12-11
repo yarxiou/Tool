@@ -211,23 +211,36 @@ Fab 免费 Quixel Megascans 素材的**批量下载器**与**一键入库器**�
 - **下载器**：4 类素材筛选；断点续传；签名链接过期（`HTTP 410`）自动换链；并发与限速；状态文件 + 目录扫描去重；GUI 确认后执行。
 - **入库器**：CDP / 专用 profile Cookie 解密 / 手动粘贴三种登录态读取；可调登录检测间隔；暂停 / 继续 / 停止；逐条成功日志（标题、类型、分类、UID、本次第几个、本机累计第几个、时间）；两阶段枚举绕过单查询约 5000 条上限；超时重试 3 次与 10 秒心跳日志。
 
-仓库顶层的 5 个 `.py` 为完整源码；`Fab_Megascans_Downloader/` 是早期单独打包目录（含旧 EXE）；4 个 `.spec` 为 PyInstaller 配置。
+源码按项目分目录，每个目录独立包含源码、README、requirements 与 PyInstaller 配置：
+
+| 目录 | 说明 |
+|---|---|
+| [`Fab_Megascans_Downloader/`](Fab_Megascans_Downloader/) | 下载器 CLI / GUI（含早期打包的 EXE） |
+| [`Fab_Quixel_Claimer/`](Fab_Quixel_Claimer/) | 入库器核心 / 兼容 CLI / GUI |
+
+入库器目录内附 `fab_megascans_downloader.py` 副本，用于枚举素材；两份内容一致。
 
 ## 安装与运行
 
 Python 3.10+（验证版本 3.13）。下载器 CLI 零第三方依赖；GUI 与入库器需要 PySide6 / cryptography / websocket-client。入库器目前面向 Windows + Edge。
 
 ```bash
+cd Fab_Megascans_Downloader
 pip install -r requirements.txt
-
 python fab_megascans_gui.py      # 下载器 GUI
+
+cd ../Fab_Quixel_Claimer
+pip install -r requirements.txt
 python fab_quixel_claim_gui.py   # 入库器 GUI
 ```
 
 CLI 示例：
 
 ```bash
+cd Fab_Megascans_Downloader
 python fab_megascans_downloader.py --limit 10 --dry-run
+
+cd ../Fab_Quixel_Claimer
 python fab_cdp_claim.py open       # 打开登录窗口
 python fab_cdp_claim.py read       # 从浏览器读取登录态
 python fab_cdp_claim.py check      # 检查登录态
@@ -246,7 +259,10 @@ python fab_cdp_claim.py claim 10 1.5   # 入库 10 个，间隔 1.5 秒
 ## 打包 EXE
 
 ```bash
+cd Fab_Megascans_Downloader
 pyinstaller --clean -y Fab_Megascans_GUI.spec
+
+cd ../Fab_Quixel_Claimer
 pyinstaller --clean -y Fab_Quixel_Claimer.spec
 ```
 

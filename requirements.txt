@@ -1,8 +1,0 @@
-# 下载器 CLI（fab_megascans_downloader.py）无需第三方依赖。
-# GUI 与入库器依赖：
-PySide6>=6.6
-cryptography>=41
-websocket-client>=1.6
-
-# 打包 EXE 时需要：
-pyinstaller>=6.0
